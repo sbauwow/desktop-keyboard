@@ -1,21 +1,36 @@
 #!/usr/bin/env python3
 """Desktop on-screen keyboard. X11 + GTK3, sends via xdotool, mic via nerd-dictation.
 
-Window does NOT take input focus, so xdotool delivers to whatever app the user
-was last typing into. Toggle visibility via SIGUSR1 (kill -USR1 <pid>) so a
-single i3 keybind can show/hide the same instance.
+Two window styles, picked per mode:
+
+* Keyboard modes (streamlined, full): override-redirect floating panel that
+  bypasses the WM and sits above tiled windows. Doesn't take focus.
+* Controls mode: managed `_NET_WM_WINDOW_TYPE_DOCK` with `_NET_WM_STRUT_PARTIAL`
+  so i3 reserves screen space at the bottom — terminals tile above it like a
+  second polybar.
+
+Window type can't change after creation, so cycling into/out of controls
+destroys and rebuilds the window. `OSKApp` owns the state and the current
+window; `OSKWindow` is the rebuildable view.
+
+Single-instance: a PID file at /tmp/desktop-keyboard.pid lets a second
+invocation send SIGUSR1 to toggle visibility, then exit.
 """
 
+import ctypes
 import os
 import signal
 import subprocess
 import sys
+import warnings
+from dataclasses import dataclass, field
 
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+gi.require_version("GdkX11", "3.0")
+from gi.repository import Gdk, GdkX11, GLib, Gtk  # noqa: E402
 
 from layouts import CONTROLS, FULL, SHIFT_MAP, STREAMLINED  # noqa: E402
 
@@ -30,6 +45,8 @@ HEIGHTS = {
     "full": 430,
     "controls": 90,
 }
+# Modes that dock (reserve screen space). All others float (override-redirect).
+DOCK_MODES = {"controls"}
 
 NERD_DICTATION = os.path.expanduser("~/nerd-dictation/nerd-dictation")
 NERD_PYTHON = os.path.expanduser("~/nerd-dictation/.venv/bin/python")
@@ -63,40 +80,97 @@ button.osk-key.ptt-listen { background-color: #ff3d3d; color: #0F0F0F; }
 """
 
 
-class OSK(Gtk.Window):
-    def __init__(self):
+# ---------- _NET_WM_STRUT_PARTIAL via ctypes ----------
+# GDK 3 in PyGObject doesn't expose XChangeProperty, so call libX11 directly.
+_libX11 = ctypes.CDLL("libX11.so.6")
+_libX11.XOpenDisplay.restype = ctypes.c_void_p
+_libX11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+_libX11.XInternAtom.restype = ctypes.c_ulong
+_libX11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+_libX11.XChangeProperty.restype = ctypes.c_int
+_libX11.XChangeProperty.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+    ctypes.c_int, ctypes.c_int,
+    ctypes.POINTER(ctypes.c_ubyte),  # data: const unsigned char *
+    ctypes.c_int,
+]
+_libX11.XFlush.argtypes = [ctypes.c_void_p]
+_libX11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+_libX11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+
+def set_bottom_strut(xid: int, bottom: int, x_start: int, x_end: int) -> None:
+    """Reserve `bottom` px at the bottom of the screen, spanning x_start..x_end."""
+    dpy = _libX11.XOpenDisplay(None)
+    if not dpy:
+        return
+    try:
+        cardinal = _libX11.XInternAtom(dpy, b"CARDINAL", 0)
+        partial_atom = _libX11.XInternAtom(dpy, b"_NET_WM_STRUT_PARTIAL", 0)
+        legacy_atom = _libX11.XInternAtom(dpy, b"_NET_WM_STRUT", 0)
+        partial = (ctypes.c_long * 12)(
+            0, 0, 0, bottom,
+            0, 0, 0, 0,
+            0, 0, x_start, x_end,
+        )
+        _libX11.XChangeProperty(
+            dpy, xid, partial_atom, cardinal, 32, 0,  # PropModeReplace=0
+            ctypes.cast(partial, ctypes.POINTER(ctypes.c_ubyte)), 12,
+        )
+        legacy = (ctypes.c_long * 4)(0, 0, 0, bottom)
+        _libX11.XChangeProperty(
+            dpy, xid, legacy_atom, cardinal, 32, 0,
+            ctypes.cast(legacy, ctypes.POINTER(ctypes.c_ubyte)), 4,
+        )
+        # Sync flushes and waits for any X errors so they surface here rather
+        # than later (and don't kill the process via Xlib's default handler).
+        _libX11.XSync(dpy, 0)
+    finally:
+        _libX11.XCloseDisplay(dpy)
+
+
+# ---------- state ----------
+@dataclass
+class State:
+    mode: str = "streamlined"
+    armed_mods: set = field(default_factory=set)
+    shift_held: bool = False
+    caps_held: bool = False
+    mic_proc: object = None  # subprocess.Popen | None
+    mic_active: bool = False
+    ptt_active: bool = False
+    visible: bool = True
+
+
+# ---------- window ----------
+class OSKWindow(Gtk.Window):
+    def __init__(self, state: State, app: "OSKApp"):
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.state = state
+        self.app = app
         self.get_style_context().add_class("osk")
         self.set_title("DesktopOSK")
         self.set_role("DesktopOSK")
-        # No focus, no taskbar, always on top, sticky across workspaces.
         self.set_accept_focus(False)
         self.set_focus_on_map(False)
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
-        self.set_keep_above(True)
         self.set_decorated(False)
-        # UTILITY (not DOCK): i3 will manage placement via for_window rules,
-        # and keep_above actually raises this above tiled windows. DOCK-type
-        # windows are ignored by i3 and end up under the tiling layer.
-        self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
-        self.stick()
         self.set_resizable(False)
-        # WM_CLASS for i3/xdotool targeting. set_wmclass is deprecated in GTK3
-        # but is the only reliable way to set both res_name and res_class
-        # before realize. Suppress the warning rather than the call.
-        import warnings
+        self.stick()
+
+        if self._is_dock():
+            # i3 must manage this so it honors the strut. DOCK type + strut is
+            # the polybar pattern; do NOT set override-redirect.
+            self.set_type_hint(Gdk.WindowTypeHint.DOCK)
+        else:
+            # Floating panel above tiled windows; bypass WM in _on_realize.
+            self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+            self.set_keep_above(True)
+
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
             self.set_wmclass("DesktopOSK", "DesktopOSK")
-
-        self.mode = "streamlined"      # cycles through MODE_CYCLE
-        self.armed_mods: set[str] = set()
-        self.shift_held = False
-        self.caps_held = False
-        self.mic_proc: subprocess.Popen | None = None
-        self.mic_active = False
-        self.ptt_active = False
 
         self.outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         self.outer.set_margin_top(6)
@@ -109,17 +183,18 @@ class OSK(Gtk.Window):
         self._size_to_monitor()
         self.connect("realize", self._on_realize)
 
+    def _is_dock(self) -> bool:
+        return self.state.mode in DOCK_MODES
+
     # ---------- layout ----------
     def _render(self):
         for child in self.outer.get_children():
             self.outer.remove(child)
-        rows = LAYOUTS[self.mode]
-        for row in rows:
+        for row in LAYOUTS[self.state.mode]:
             box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
             box.set_homogeneous(False)
             for key in row:
-                btn = self._make_key(key)
-                box.pack_start(btn, True, True, 0)
+                box.pack_start(self._make_key(key), True, True, 0)
             self.outer.pack_start(box, True, True, 0)
         self.outer.show_all()
 
@@ -131,17 +206,15 @@ class OSK(Gtk.Window):
         weight = key.get("weight", 1.0)
         btn.set_size_request(int(56 * weight), -1)
         if kind == "ptt":
-            # Push-to-talk: dictate while held, stop on release. Distinct from
-            # the toggle mic in streamlined/full modes.
             btn.connect("button-press-event", self._on_ptt_press)
             btn.connect("button-release-event", self._on_ptt_release)
         else:
             btn.connect("clicked", self._on_press, kind, payload, key)
-        if kind == "mod" and payload in self.armed_mods:
+        if kind == "mod" and payload in self.state.armed_mods:
             btn.get_style_context().add_class("armed")
-        if kind == "action" and payload == "mic" and self.mic_active:
+        if kind == "action" and payload == "mic" and self.state.mic_active:
             btn.get_style_context().add_class("mic-on")
-        if kind == "ptt" and self.ptt_active:
+        if kind == "ptt" and self.state.ptt_active:
             btn.get_style_context().add_class("ptt-listen")
         return btn
 
@@ -150,13 +223,12 @@ class OSK(Gtk.Window):
         if kind != "char":
             return key["label"]
         ch = payload
-        # If the label is a multi-char display name (e.g. "Space"), keep it.
         if len(key["label"]) > 1 and key["label"] != ch:
             return key["label"]
-        shifted = self.shift_held or self.caps_held
+        shifted = self.state.shift_held or self.state.caps_held
         if shifted and ch.isalpha():
             return ch.upper()
-        if self.shift_held and ch in SHIFT_MAP:
+        if self.state.shift_held and ch in SHIFT_MAP:
             return SHIFT_MAP[ch]
         return ch
 
@@ -167,9 +239,9 @@ class OSK(Gtk.Window):
             return
         if kind == "char":
             text = payload
-            if (self.shift_held or self.caps_held) and text.isalpha():
+            if (self.state.shift_held or self.state.caps_held) and text.isalpha():
                 text = text.upper()
-            elif self.shift_held and text in SHIFT_MAP:
+            elif self.state.shift_held and text in SHIFT_MAP:
                 text = SHIFT_MAP[text]
             self._send_char(text)
             self._consume_oneshot()
@@ -182,8 +254,7 @@ class OSK(Gtk.Window):
             self._action(payload)
 
     def _send_char(self, text: str):
-        # If a non-shift modifier is armed, send as a key combo, not literal text.
-        mods = [m for m in self.armed_mods if m not in {"shift", "caps"}]
+        mods = [m for m in self.state.armed_mods if m not in {"shift", "caps"}]
         if mods:
             combo = "+".join(mods + [text])
             subprocess.Popen(["xdotool", "key", "--clearmodifiers", combo])
@@ -191,73 +262,70 @@ class OSK(Gtk.Window):
             subprocess.Popen(["xdotool", "type", "--clearmodifiers", "--", text])
 
     def _send_key(self, keysym: str):
-        mods = [m for m in self.armed_mods if m not in {"shift", "caps"}]
+        mods = [m for m in self.state.armed_mods if m not in {"shift", "caps"}]
         if "+" in keysym:
             combo = keysym
         elif mods:
             combo = "+".join(mods + [keysym])
         else:
             combo = keysym
-        if self.shift_held and "+" not in keysym and not keysym.startswith("shift"):
+        if self.state.shift_held and "+" not in keysym \
+                and not keysym.startswith("shift"):
             combo = "shift+" + combo
         subprocess.Popen(["xdotool", "key", "--clearmodifiers", combo])
 
     def _toggle_mod(self, mod: str):
         if mod == "caps":
-            self.caps_held = not self.caps_held
+            self.state.caps_held = not self.state.caps_held
         elif mod == "shift":
-            self.shift_held = not self.shift_held
-            if self.shift_held:
-                self.armed_mods.add("shift")
+            self.state.shift_held = not self.state.shift_held
+            if self.state.shift_held:
+                self.state.armed_mods.add("shift")
             else:
-                self.armed_mods.discard("shift")
+                self.state.armed_mods.discard("shift")
         else:
-            if mod in self.armed_mods:
-                self.armed_mods.discard(mod)
+            if mod in self.state.armed_mods:
+                self.state.armed_mods.discard(mod)
             else:
-                self.armed_mods.add(mod)
+                self.state.armed_mods.add(mod)
         self._render()
 
     def _consume_oneshot(self):
-        # Modifiers (except caps) clear after one keystroke, like a real OSK.
-        if self.shift_held:
-            self.shift_held = False
-        for m in list(self.armed_mods):
+        if self.state.shift_held:
+            self.state.shift_held = False
+        for m in list(self.state.armed_mods):
             if m != "caps":
-                self.armed_mods.discard(m)
+                self.state.armed_mods.discard(m)
         self._render()
 
     # ---------- actions ----------
     def _action(self, name: str):
         if name == "mode":
-            i = MODE_CYCLE.index(self.mode)
-            self.mode = MODE_CYCLE[(i + 1) % len(MODE_CYCLE)]
-            self._render()
-            self._size_to_monitor()
+            self.app.cycle_mode()
         elif name == "hide":
-            self.hide()
+            self.app.toggle_visible()
         elif name == "mic":
             self._toggle_mic()
 
     # ---------- push-to-talk ----------
     def _on_ptt_press(self, _btn, _event):
-        if self.ptt_active:
+        if self.state.ptt_active:
             return False
         if not os.path.exists(NERD_PYTHON) or not os.path.exists(NERD_DICTATION):
             self._notify("nerd-dictation not installed at ~/nerd-dictation")
             return False
-        self.mic_proc = subprocess.Popen(
+        self.state.mic_proc = subprocess.Popen(
             [NERD_PYTHON, NERD_DICTATION, "begin",
              "--vosk-model-dir", NERD_MODEL])
-        self.ptt_active = True
+        self.state.ptt_active = True
         self._render()
         return False
 
     def _on_ptt_release(self, _btn, _event):
-        if not self.ptt_active:
+        if not self.state.ptt_active:
             return False
         subprocess.Popen([NERD_PYTHON, NERD_DICTATION, "end"])
-        self.ptt_active = False
+        self.state.ptt_active = False
         self._render()
         return False
 
@@ -265,14 +333,14 @@ class OSK(Gtk.Window):
         if not os.path.exists(NERD_PYTHON) or not os.path.exists(NERD_DICTATION):
             self._notify("nerd-dictation not installed at ~/nerd-dictation")
             return
-        if self.mic_active:
+        if self.state.mic_active:
             subprocess.Popen([NERD_PYTHON, NERD_DICTATION, "end"])
-            self.mic_active = False
+            self.state.mic_active = False
         else:
-            self.mic_proc = subprocess.Popen(
+            self.state.mic_proc = subprocess.Popen(
                 [NERD_PYTHON, NERD_DICTATION, "begin",
                  "--vosk-model-dir", NERD_MODEL])
-            self.mic_active = True
+            self.state.mic_active = True
         self._render()
 
     @staticmethod
@@ -285,25 +353,93 @@ class OSK(Gtk.Window):
         monitor = display.get_primary_monitor() or display.get_monitor(0)
         geom = monitor.get_geometry()
         width = geom.width
-        height = HEIGHTS[self.mode]
-        # Lift above polybar (40px tall, anchored at bottom).
-        polybar_offset = 40
+        height = HEIGHTS[self.state.mode]
         self.set_default_size(width, height)
         self.resize(width, height)
-        self.move(geom.x, geom.y + geom.height - height - polybar_offset)
+        # Anchor flush to the bottom of the primary monitor.
+        y = geom.y + geom.height - height
+        self.move(geom.x, y)
 
     def _on_realize(self, *_):
-        # Bypass the WM entirely (i3 was unmapping the window into Withdrawn state
-        # despite the floating/no_focus rules). Override-redirect is the standard
-        # pattern for system-tray-style floating panels (trayer, stalonetray).
         gw = self.get_window()
-        if gw is not None:
+        if gw is None:
+            return
+        if self._is_dock():
+            display = Gdk.Display.get_default()
+            monitor = display.get_primary_monitor() or display.get_monitor(0)
+            geom = monitor.get_geometry()
+            xid = GdkX11.X11Window.get_xid(gw)
+            set_bottom_strut(
+                xid,
+                bottom=HEIGHTS[self.state.mode],
+                x_start=geom.x,
+                x_end=geom.x + geom.width - 1,
+            )
+        else:
+            # Float above tiled windows, fully bypassing the WM.
             gw.set_override_redirect(True)
         self._size_to_monitor()
 
 
+# ---------- controller ----------
+class OSKApp:
+    def __init__(self):
+        self.state = State()
+        self.win: OSKWindow | None = None
+        self._build()
+
+    def _build(self):
+        old = self.win
+        self.win = OSKWindow(self.state, self)
+        # Connect destroy handler before show so the disconnect-on-rebuild
+        # below has a symmetric counterpart.
+        self.win.connect("destroy", self._on_destroy)
+        if self.state.visible:
+            self.win.show_all()
+            self.win.present_with_time(0)
+            gw = self.win.get_window()
+            if gw is not None and not self.win._is_dock():
+                gw.raise_()
+        if old is not None:
+            try:
+                old.disconnect_by_func(self._on_destroy)
+            except TypeError:
+                pass
+            old.destroy()
+
+    def cycle_mode(self):
+        i = MODE_CYCLE.index(self.state.mode)
+        self.state.mode = MODE_CYCLE[(i + 1) % len(MODE_CYCLE)]
+        # Clear transient modifier state so a stuck Shift doesn't survive
+        # a window rebuild.
+        self.state.shift_held = False
+        self.state.armed_mods = {m for m in self.state.armed_mods if m == "caps"}
+        self._build()
+
+    def toggle_visible(self):
+        self.state.visible = not self.state.visible
+        if self.state.visible:
+            self.win.show_all()
+            self.win.present_with_time(0)
+            gw = self.win.get_window()
+            if gw is not None and not self.win._is_dock():
+                gw.raise_()
+        else:
+            self.win.hide()
+
+    def _on_destroy(self, *_):
+        # Final window destroyed — clean up and exit.
+        try:
+            os.unlink(PIDFILE)
+        except OSError:
+            pass
+        Gtk.main_quit()
+
+    def quit(self):
+        self._on_destroy()
+
+
 def main():
-    # PID file so SIGUSR1 from i3 can toggle a single instance.
     if os.path.exists(PIDFILE):
         try:
             old = int(open(PIDFILE).read().strip())
@@ -319,30 +455,12 @@ def main():
     Gtk.StyleContext.add_provider_for_screen(
         Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-    win = OSK()
-    win.show_all()
-    win.present_with_time(0)
-
-    def _show():
-        win.show_all()
-        win.present_with_time(0)
-        gw = win.get_window()
-        if gw is not None:
-            gw.raise_()
-        return False
+    app = OSKApp()
 
     def _toggle(_signum, _frame):
-        GLib.idle_add(lambda: (win.hide() if win.is_visible() else _show()) or False)
+        GLib.idle_add(lambda: app.toggle_visible() or False)
     signal.signal(signal.SIGUSR1, _toggle)
-
-    def _quit(*_):
-        try:
-            os.unlink(PIDFILE)
-        except OSError:
-            pass
-        Gtk.main_quit()
-    win.connect("destroy", _quit)
-    signal.signal(signal.SIGTERM, lambda *_: _quit())
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
 
     Gtk.main()
 
