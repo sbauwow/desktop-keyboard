@@ -145,7 +145,17 @@ class State:
 # ---------- window ----------
 class OSKWindow(Gtk.Window):
     def __init__(self, state: State, app: "OSKApp"):
-        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        # POPUP windows are override-redirect from creation, so GDK tracks
+        # their position correctly. Setting override-redirect *after* realize
+        # on a TOPLEVEL leaves GDK's cached window origin at (0,0), which
+        # mis-translates screen coords during touch hit-testing.
+        # Dock mode still needs the WM to honor _NET_WM_STRUT, so it stays
+        # TOPLEVEL.
+        is_dock_mode = state.mode in DOCK_MODES
+        super().__init__(
+            type=Gtk.WindowType.TOPLEVEL if is_dock_mode
+            else Gtk.WindowType.POPUP
+        )
         self.state = state
         self.app = app
         self.get_style_context().add_class("osk")
@@ -205,11 +215,29 @@ class OSKWindow(Gtk.Window):
         kind, payload = key["send"]
         weight = key.get("weight", 1.0)
         btn.set_size_request(int(56 * weight), -1)
+        # On override-redirect X11 windows, GTK's touch->pointer emulation is
+        # unreliable: touch events arrive as GdkEventTouch and never synthesize
+        # the press+release pair that `clicked` requires. GestureMultiPress
+        # fires uniformly for mouse and touch, so we dispatch on press.
+        btn.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.TOUCH_MASK
+        )
+        gesture = Gtk.GestureMultiPress.new(btn)
+        gesture.set_touch_only(False)
+        gesture.set_button(0)
+        # BUBBLE (default) matches GtkButton's own internal click gesture so we
+        # share its hit-test resolution. CAPTURE fired during the root->target
+        # capture pass and dispatched on the wrong key after mode rebuilds.
+        gesture.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        btn._osk_gesture = gesture  # keep alive with the widget
         if kind == "ptt":
-            btn.connect("button-press-event", self._on_ptt_press)
-            btn.connect("button-release-event", self._on_ptt_release)
+            gesture.connect("pressed", self._on_ptt_pressed)
+            gesture.connect("released", self._on_ptt_released)
+            gesture.connect("cancel", self._on_ptt_cancel)
         else:
-            btn.connect("clicked", self._on_press, kind, payload, key)
+            gesture.connect("pressed", self._on_pressed, kind, payload, key)
         if kind == "mod" and payload in self.state.armed_mods:
             btn.get_style_context().add_class("armed")
         if kind == "action" and payload == "mic" and self.state.mic_active:
@@ -233,7 +261,7 @@ class OSKWindow(Gtk.Window):
         return ch
 
     # ---------- input dispatch ----------
-    def _on_press(self, _btn, kind, payload, _key):
+    def _on_pressed(self, _gesture, _n_press, _x, _y, kind, payload, _key):
         if kind == "i3":
             subprocess.Popen(["i3-msg", payload])
             return
@@ -308,26 +336,32 @@ class OSKWindow(Gtk.Window):
             self._toggle_mic()
 
     # ---------- push-to-talk ----------
-    def _on_ptt_press(self, _btn, _event):
+    def _on_ptt_pressed(self, _gesture, _n_press, _x, _y):
         if self.state.ptt_active:
-            return False
+            return
         if not os.path.exists(NERD_PYTHON) or not os.path.exists(NERD_DICTATION):
             self._notify("nerd-dictation not installed at ~/nerd-dictation")
-            return False
+            return
         self.state.mic_proc = subprocess.Popen(
             [NERD_PYTHON, NERD_DICTATION, "begin",
              "--vosk-model-dir", NERD_MODEL])
         self.state.ptt_active = True
         self._render()
-        return False
 
-    def _on_ptt_release(self, _btn, _event):
+    def _on_ptt_released(self, _gesture, _n_press, _x, _y):
+        self._end_ptt()
+
+    def _on_ptt_cancel(self, _gesture, _sequence):
+        # Touch sequence canceled (finger left the widget, system grab, etc.).
+        # End dictation so we don't leave a stuck mic process.
+        self._end_ptt()
+
+    def _end_ptt(self):
         if not self.state.ptt_active:
-            return False
+            return
         subprocess.Popen([NERD_PYTHON, NERD_DICTATION, "end"])
         self.state.ptt_active = False
         self._render()
-        return False
 
     def _toggle_mic(self):
         if not os.path.exists(NERD_PYTHON) or not os.path.exists(NERD_DICTATION):
@@ -364,6 +398,10 @@ class OSKWindow(Gtk.Window):
         gw = self.get_window()
         if gw is None:
             return
+        # Let multiple input devices (touch + mouse) target this window
+        # concurrently. Without this, simultaneous touchpoints from a
+        # touchscreen can be dropped on override-redirect windows.
+        gw.set_support_multidevice(True)
         if self._is_dock():
             display = Gdk.Display.get_default()
             monitor = display.get_primary_monitor() or display.get_monitor(0)
@@ -375,9 +413,8 @@ class OSKWindow(Gtk.Window):
                 x_start=geom.x,
                 x_end=geom.x + geom.width - 1,
             )
-        else:
-            # Float above tiled windows, fully bypassing the WM.
-            gw.set_override_redirect(True)
+        # else: POPUP window is already override-redirect from creation;
+        # GDK's position cache is correct without any post-realize toggling.
         self._size_to_monitor()
 
 
@@ -389,10 +426,19 @@ class OSKApp:
         self._build()
 
     def _build(self):
+        # Tear down the old window BEFORE creating the new one. With two
+        # override-redirect windows briefly stacked, X11 input routing can
+        # latch onto the doomed window and deliver touches at the wrong
+        # coordinates relative to the visible (new) layout.
         old = self.win
+        self.win = None
+        if old is not None:
+            try:
+                old.disconnect_by_func(self._on_destroy)
+            except TypeError:
+                pass
+            old.destroy()
         self.win = OSKWindow(self.state, self)
-        # Connect destroy handler before show so the disconnect-on-rebuild
-        # below has a symmetric counterpart.
         self.win.connect("destroy", self._on_destroy)
         if self.state.visible:
             self.win.show_all()
@@ -400,12 +446,6 @@ class OSKApp:
             gw = self.win.get_window()
             if gw is not None and not self.win._is_dock():
                 gw.raise_()
-        if old is not None:
-            try:
-                old.disconnect_by_func(self._on_destroy)
-            except TypeError:
-                pass
-            old.destroy()
 
     def cycle_mode(self):
         i = MODE_CYCLE.index(self.state.mode)
