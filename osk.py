@@ -58,10 +58,16 @@ PIDFILE = "/tmp/desktop-keyboard.pid"
 
 # Touchscreen taps on this override-redirect window often arrive twice for one
 # physical press (digitizer contact bounce, or touch + emulated-pointer double
-# delivery with multidevice on). Drop a repeat press on the SAME key within
-# this window. 150ms >> digitizer bounce (<50ms), << deliberate same-key
-# double-tap (>200ms), so intentional repeats (e.g. "ss") still register.
-DEBOUNCE_S = 0.15
+# delivery with multidevice on). A spurious re-press of the same key while it
+# is still held, or within DEBOUNCE_S of the last emit, is dropped.
+DEBOUNCE_S = 0.18
+# Press-and-hold auto-repeat, like a held physical key: emit once on press,
+# then if still held wait REPEAT_DELAY_S before repeating every
+# REPEAT_INTERVAL_S until release. This is the intended way to type a run of
+# the same character (hold the key) instead of tapping repeatedly — which is
+# what makes touchscreen bounce produce duplicates.
+REPEAT_DELAY_S = 0.4
+REPEAT_INTERVAL_S = 0.11
 
 
 CSS = b"""
@@ -168,6 +174,13 @@ class OSKWindow(Gtk.Window):
         )
         self.state = state
         self.app = app
+        # Press-and-hold auto-repeat / debounce bookkeeping. Kept on the
+        # window (not per-button) so it survives _render() rebuilding buttons.
+        self._held = False
+        self._last_key = None       # (kind, payload) of the active press
+        self._last_fire = 0.0       # monotonic time of last emit
+        self._repeat_source = None  # GLib timeout id while repeating
+        self.connect("destroy", lambda *_: self._stop_repeat())
         self.get_style_context().add_class("osk")
         self.set_title("DesktopOSK")
         self.set_role("DesktopOSK")
@@ -248,6 +261,8 @@ class OSKWindow(Gtk.Window):
             gesture.connect("cancel", self._on_ptt_cancel)
         else:
             gesture.connect("pressed", self._on_pressed, kind, payload, key)
+            gesture.connect("released", self._on_key_released)
+            gesture.connect("cancel", self._on_key_cancel)
         if kind == "mod" and payload in self.state.armed_mods:
             btn.get_style_context().add_class("armed")
         if kind == "action" and payload == "mic" and self.state.mic_active:
@@ -271,15 +286,30 @@ class OSKWindow(Gtk.Window):
         return ch
 
     # ---------- input dispatch ----------
-    def _on_pressed(self, _gesture, _n_press, _x, _y, kind, payload, _key):
-        # Per-key debounce: collapse a bounced/double-delivered tap on the same
-        # button into one logical press. Buttons are recreated on every
-        # _render(), so this state never needs explicit reset.
-        btn = _gesture.get_widget()
+    def _on_pressed(self, _gesture, _n_press, _x, _y, kind, payload, key):
+        # Drop a spurious re-press of the same key: while it is still held
+        # (bounce arriving before release), or within DEBOUNCE_S of the last
+        # emit (bounce arriving just after release). This state lives on the
+        # window so it survives _render() rebuilding the buttons.
         now = time.monotonic()
-        if now - getattr(btn, "_osk_last_press", 0.0) < DEBOUNCE_S:
+        same = (kind, payload) == self._last_key
+        if same and (self._held or now - self._last_fire < DEBOUNCE_S):
             return
-        btn._osk_last_press = now
+        self._stop_repeat()
+        self._held = True
+        self._last_key = (kind, payload)
+        self._last_fire = now
+        self._dispatch(kind, payload, key)
+        # Auto-repeat only plain char/key presses with no modifier armed.
+        # With a modifier/shift, _consume_oneshot() re-renders and destroys
+        # this gesture, so "released" would never fire to stop the repeat.
+        if kind in ("char", "key") \
+                and not self.state.armed_mods and not self.state.shift_held:
+            self._repeat_source = GLib.timeout_add(
+                int(REPEAT_DELAY_S * 1000),
+                self._begin_repeat, kind, payload, key)
+
+    def _dispatch(self, kind, payload, _key):
         if kind == "i3":
             subprocess.Popen(["i3-msg", payload])
             return
@@ -298,6 +328,41 @@ class OSKWindow(Gtk.Window):
             self._toggle_mod(payload)
         elif kind == "action":
             self._action(payload)
+
+    # ---------- press-and-hold auto-repeat ----------
+    def _begin_repeat(self, kind, payload, key):
+        # Initial hold delay elapsed: emit once, then switch to the fast
+        # repeat interval. Returns False so this one-shot delay source ends.
+        if not self._held:
+            self._repeat_source = None
+            return False
+        self._dispatch(kind, payload, key)
+        self._repeat_source = GLib.timeout_add(
+            int(REPEAT_INTERVAL_S * 1000),
+            self._do_repeat, kind, payload, key)
+        return False
+
+    def _do_repeat(self, kind, payload, key):
+        if not self._held:
+            self._repeat_source = None
+            return False
+        self._dispatch(kind, payload, key)
+        return True  # keep firing until release
+
+    def _stop_repeat(self):
+        if self._repeat_source is not None:
+            GLib.source_remove(self._repeat_source)
+            self._repeat_source = None
+
+    def _on_key_released(self, _gesture, _n_press, _x, _y):
+        self._held = False
+        self._stop_repeat()
+
+    def _on_key_cancel(self, _gesture, _sequence):
+        # Touch sequence cancelled (finger slid off, grab broken) — treat as
+        # release so a held key doesn't repeat forever.
+        self._held = False
+        self._stop_repeat()
 
     def _send_char(self, text: str):
         mods = [m for m in self.state.armed_mods if m not in {"shift", "caps"}]
@@ -337,12 +402,19 @@ class OSKWindow(Gtk.Window):
         self._render()
 
     def _consume_oneshot(self):
+        # Only re-render if a one-shot modifier was actually cleared.
+        # Rebuilding the buttons on *every* keypress destroyed the gesture
+        # mid-press (defeating debounce and making hold-to-repeat impossible).
+        changed = False
         if self.state.shift_held:
             self.state.shift_held = False
+            changed = True
         for m in list(self.state.armed_mods):
             if m != "caps":
                 self.state.armed_mods.discard(m)
-        self._render()
+                changed = True
+        if changed:
+            self._render()
 
     # ---------- actions ----------
     def _action(self, name: str):
@@ -483,6 +555,10 @@ class OSKApp:
             if gw is not None and not self.win._is_dock():
                 gw.raise_()
         else:
+            # Hiding mid-hold means no "released" will arrive; stop any
+            # in-flight auto-repeat so it can't run away while hidden.
+            self.win._held = False
+            self.win._stop_repeat()
             self.win.hide()
 
     def _on_destroy(self, *_):
