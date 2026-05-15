@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 sbauwow
 """Key-table definitions for the desktop OSK.
 
 Each key is a dict:

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 sbauwow
 """Desktop on-screen keyboard. X11 + GTK3, sends via xdotool, mic via nerd-dictation.
 
 Two window styles, picked per mode:
