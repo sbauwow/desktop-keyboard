@@ -22,6 +22,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 import warnings
 from dataclasses import dataclass, field
 
@@ -52,6 +53,13 @@ NERD_DICTATION = os.path.expanduser("~/nerd-dictation/nerd-dictation")
 NERD_PYTHON = os.path.expanduser("~/nerd-dictation/.venv/bin/python")
 NERD_MODEL = os.path.expanduser("~/nerd-dictation/model/en")
 PIDFILE = "/tmp/desktop-keyboard.pid"
+
+# Touchscreen taps on this override-redirect window often arrive twice for one
+# physical press (digitizer contact bounce, or touch + emulated-pointer double
+# delivery with multidevice on). Drop a repeat press on the SAME key within
+# this window. 150ms >> digitizer bounce (<50ms), << deliberate same-key
+# double-tap (>200ms), so intentional repeats (e.g. "ss") still register.
+DEBOUNCE_S = 0.15
 
 
 CSS = b"""
@@ -262,6 +270,14 @@ class OSKWindow(Gtk.Window):
 
     # ---------- input dispatch ----------
     def _on_pressed(self, _gesture, _n_press, _x, _y, kind, payload, _key):
+        # Per-key debounce: collapse a bounced/double-delivered tap on the same
+        # button into one logical press. Buttons are recreated on every
+        # _render(), so this state never needs explicit reset.
+        btn = _gesture.get_widget()
+        now = time.monotonic()
+        if now - getattr(btn, "_osk_last_press", 0.0) < DEBOUNCE_S:
+            return
+        btn._osk_last_press = now
         if kind == "i3":
             subprocess.Popen(["i3-msg", payload])
             return
