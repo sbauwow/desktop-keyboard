@@ -35,6 +35,7 @@ STREAMLINED = [
         {"label": "Space", "send": ("char", " "),       "weight": 5.0},
         {"label": "⏎",     "send": ("key", "Return"),   "weight": 1.5},
         {"label": "⌫",     "send": ("key", "BackSpace"),"weight": 1.5},
+        {"label": "Del",   "send": ("key", "Delete"),   "weight": 1.5},
     ],
 ]
 
@@ -100,6 +101,7 @@ CONTROLS = [
         {"label": "↑",       "send": ("key", "Up"),            "weight": 0.9},
         {"label": "→",       "send": ("key", "Right"),         "weight": 0.9},
         {"label": "⏎ Enter", "send": ("key", "Return"),        "weight": 1.4},
+        {"label": "⌫",       "send": ("key", "BackSpace"),     "weight": 1.0},
         {"label": "● Talk",  "send": ("ptt", "mic"),           "weight": 1.6},
         {"label": "ABC",     "send": ("action", "mode"),       "weight": 1.0},
         {"label": "—",       "send": ("action", "hide"),       "weight": 0.8},
