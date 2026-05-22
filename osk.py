@@ -514,6 +514,16 @@ class OSKApp:
         self.state = State()
         self.win: OSKWindow | None = None
         self._build()
+        # Re-fit to the panel when the screen geometry changes (e.g. the
+        # display gets rotated by autorotate.py) so the keyboard keeps
+        # spanning the new width and stays anchored to the bottom edge.
+        screen = Gdk.Screen.get_default()
+        if screen is not None:
+            screen.connect("size-changed", self._on_screen_changed)
+
+    def _on_screen_changed(self, _screen):
+        if self.win is not None:
+            self.win._size_to_monitor()
 
     def _build(self):
         # Tear down the old window BEFORE creating the new one. With two
