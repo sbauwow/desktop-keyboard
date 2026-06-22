@@ -368,9 +368,9 @@ class OSKWindow(Gtk.Window):
         mods = [m for m in self.state.armed_mods if m not in {"shift", "caps"}]
         if mods:
             combo = "+".join(mods + [text])
-            subprocess.Popen(["xdotool", "key", "--clearmodifiers", combo])
+            subprocess.run(["xdotool", "key", "--clearmodifiers", combo])
         else:
-            subprocess.Popen(["xdotool", "type", "--clearmodifiers", "--", text])
+            subprocess.run(["xdotool", "type", "--clearmodifiers", "--", text])
 
     def _send_key(self, keysym: str):
         mods = [m for m in self.state.armed_mods if m not in {"shift", "caps"}]
@@ -383,7 +383,7 @@ class OSKWindow(Gtk.Window):
         if self.state.shift_held and "+" not in keysym \
                 and not keysym.startswith("shift"):
             combo = "shift+" + combo
-        subprocess.Popen(["xdotool", "key", "--clearmodifiers", combo])
+        subprocess.run(["xdotool", "key", "--clearmodifiers", combo])
 
     def _toggle_mod(self, mod: str):
         if mod == "caps":
